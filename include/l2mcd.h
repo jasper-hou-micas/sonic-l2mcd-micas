@@ -188,8 +188,10 @@ typedef struct l2mcd_if_tree_s
     uint32_t ifid;
     int sock_fd;
     char iname[L2MCD_IFNAME_SIZE];
-    int oper;
+    int oper;       /* the port takes part in snooping: link up and, unless it is a
+                     * LAG member, its kernel bridge port forwarding (l2mcd_if_forwarding) */
     int po_id;
+    int link;       /* the netdev's link (IFF_RUNNING) as last reported */
     int rx_pkts;
     uint32_t sock_pkts;
     uint32_t sock_drops;
@@ -214,6 +216,8 @@ typedef struct
 
 typedef struct
 {
+    uint32_t not_fwd;           /* IGMP/MLD received on a port that is not forwarding */
+    uint32_t tx_not_fwd;        /* IGMP/MLD not sent: the port is not forwarding */
     uint32_t tot_pkts;
     uint32_t igmp_pkts;
     uint32_t mld_pkts;
@@ -320,6 +324,8 @@ extern L2MCD_CONTEXT l2mcd_context;
 #define g_l2mcd_if_to_kif_tree            l2mcd_context.if_to_kif_tree
 #define g_l2mcd_kif_to_if_tree            l2mcd_context.kif_to_if_tree
 #define g_l2mcd_rx_is_l2_sock             l2mcd_context.rx_is_l2_sock
+#define g_rx_stats_not_fwd                l2mcd_context.rx_stats.not_fwd
+#define g_tx_stats_not_fwd                l2mcd_context.rx_stats.tx_not_fwd
 #define g_rx_stats_non_igmp_pkts          l2mcd_context.rx_stats.non_igmp_pkts
 #define g_rx_stats_non_mld_pkts           l2mcd_context.rx_stats.non_mld_pkts
 #define g_rx_stats_igmp_pkts              l2mcd_context.rx_stats.igmp_pkts
@@ -433,6 +439,40 @@ void portdb_insert_addr_ipv4_list(L2MCD_AVL_TREE *portdb_tree, UINT32 port_index
 void portdb_insert_addr_ipv6_list(L2MCD_AVL_TREE *portdb_tree, UINT32 port_index,
                      IPV6_ADDRESS *ipaddress, UINT8 prefix_length, VRF_INDEX vrf_index, UINT32 flags);
 int l2mcd_portstate_update(int kif, int state, char *iname);
+
+/* Spanning tree. l2mcd receives and sends IGMP/MLD on the ports' own
+ * netdevs, outside the kernel bridge and the chip's STP check, so it must
+ * hold itself to the ports' STP state. The state is the kernel bridge port's
+ * (BR_STATE_*), as an STP daemon that drives the kernel bridge sets it
+ * (mstpd, for one); l2mcd reads it from the AF_BRIDGE link messages on the
+ * netlink socket it already has, and from a dump at start and after a lost
+ * message. A port takes part in snooping only while it is forwarding: frames
+ * from any other port are dropped before they are parsed, nothing is sent out
+ * of one, and a port that stops forwarding loses its groups and router-port
+ * entry as at a link-down (they come back, with its static entries, when it
+ * forwards again). A bridge without STP holds every port with link
+ * forwarding, so snooping without STP is as before. A port whose state is not
+ * known (not, or not yet, a bridge port) is not forwarding. A LAG member
+ * follows its link: its frames are taken, and sent, as the LAG's, whose
+ * bridge port state decides. The state is per port, not per VLAN. sonic-stp
+ * (stpd) sets no kernel port state: it takes a blocking port out of the
+ * VLAN in the kernel instead, so under stpd every port reads forwarding here
+ * and this changes nothing. */
+#define L2MCD_STP_STATE
+#define L2MCD_BRSTATE_UNKNOWN (-1)
+struct nlmsghdr;
+int l2mcd_brport_state(uint32_t kif);
+const char *l2mcd_brport_state_name(int state);
+void l2mcd_brport_set(uint32_t kif, int state);
+void l2mcd_brport_clear_all(void);
+int l2mcd_if_forwarding(l2mcd_if_tree_t *t);
+void l2mcd_port_reevaluate(uint32_t kif, const char *why);
+void l2mcd_port_reevaluate_all(const char *why);
+int l2mcd_rx_port_ok(int afi, uint32_t vid, l2mcd_if_tree_t *t);
+int l2mcd_tx_port_ok(l2mcd_if_tree_t *t, uint32_t vid);
+int is_interface_link_up(char *ifname);
+void l2mcd_nl_link_msg(struct nlmsghdr *h, int dump);
+int l2mcd_brport_resync(void);
 int l3_time_freq_init(void);
 int l2mcd_port_list_update(char *pnames, int oper_state, int is_add);
 void l2mcsyncd_send_notify(char *type, char *option, char *param);
