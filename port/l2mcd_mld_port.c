@@ -265,6 +265,8 @@ int mld_if_set_version_api(int vrf_index, uint32_t vid, int version, int afi,uin
 	return 0; 
 }
 
+int is_interface_up(char *ifname);
+
 int mld_snooping_mrouter_if_set_api(int vid, int iftype, char *ifname, int enable, uint8_t afi, uint8_t type)
 {
 	ifindex_t ifindex = 0;
@@ -305,6 +307,14 @@ int mld_snooping_mrouter_if_set_api(int vid, int iftype, char *ifname, int enabl
 		return (MLD_SUCCESS);
 	}
 
+	if (enable && !is_interface_up(if_name))
+	{
+		/* kept (the pending list above), not made: a port that is not
+		 * forwarding is no router port; mld_protocol_port_state_notify()
+		 * makes it when the port forwards (L2MCD_STP_STATE) */
+		L2MCD_VLAN_LOG_INFO(vid, "%s:%d:[vlan:%d] static mrouter %s kept: the port is not forwarding", FN, LN, vid, if_name);
+		return (MLD_SUCCESS);
+	}
 	if (mld_vdb_vlan_is_present_in_protocol(vlan_node, afi))
 	{
 		mld_proto_snooping_mrouter_if_set_api(vlan_node,
@@ -1639,6 +1649,21 @@ mcgrp_notify_l2_staticGroup_change(UINT32 afi,
     {
         L2MCD_LOG_NOTICE("%s port:%d vport NULL port:%d", FN, vir_port_id,phy_port_id);
 		return;
+    }
+    if (insert_flag)
+    {
+        MCGRP_PORT_ENTRY *pport = mcgrp_find_phy_port_entry(mcgrp, mcgrp_vport, phy_port_id);
+
+        if (!pport || !pport->is_up)
+        {
+            /* kept (the port tree above), not made: a port that is not up --
+             * one that has link but is not forwarding (L2MCD_STP_STATE) -- gets
+             * no member, in l2mcd or in APPL_DB, and sends no report;
+             * mld_static_grp_replay_confg() makes it when the port comes up */
+            L2MCD_VLAN_LOG_INFO(vir_port_id, "%s:%d static %s on port %d kept: the port is not up",
+                                FN, LN, mcast_print_addr(group_addr), phy_port_id);
+            return;
+        }
     }
     // Join is equivalent to a EXCL none; Leave is equivalent to INCL none
     mcgrp_action = (insert_flag ? IS_EXCL : TO_INCL);

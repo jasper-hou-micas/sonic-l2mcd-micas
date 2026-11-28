@@ -458,6 +458,14 @@ int l2mcd_send_pkt(void *msg, ifindex_t phy_port_id, uint16_t ivid,
             return -1;
         }
         l2mcd_if_tree = M_AVLL_FIND(g_l2mcd_if_to_kif_tree, &phy_port_id);
+        if (l2mcd_if_tree && !l2mcd_tx_port_ok(l2mcd_if_tree, ivid))
+        {
+            /* not forwarding (L2MCD_STP_STATE): nothing goes out of it. A
+             * VLAN-wide send (is_bcast) leaves through the kernel bridge,
+             * which sends nothing out of a port that is not forwarding. */
+            free(send_pkt);
+            return 0;
+        }
         if (l2mcd_if_tree)
         {
             sa.sll_ifindex = l2mcd_if_tree->kif;
@@ -546,6 +554,8 @@ int l2mcd_fwd_pkt(void *msg, ifindex_t phy_port_id, uint16_t vlan_id, MCGRP_CLAS
         L2MCD_LOG_ERR("Interface not found for phy_port:%d", phy_port_id);
         return -1;
     }
+    if (!l2mcd_tx_port_ok(l2mcd_if_tree, vlan_id))
+        return 0;   /* not forwarding (L2MCD_STP_STATE): nothing goes out of it */
     sa.sll_ifindex = l2mcd_if_tree->kif;
     memcpy(ifname, l2mcd_if_tree->iname, L2MCD_IFNAME_SIZE);
 

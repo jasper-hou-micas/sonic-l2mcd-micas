@@ -19,6 +19,7 @@
 #include "l2mcd_mcast_co.h"
 #include "l2mcd_mld_port.h"
 #include "l2mcd_portdb.h"
+#include <linux/if_bridge.h>
 
 extern struct list *snooping_enabled_vlans[MCAST_AFI_MAX];
 struct list *pending_interface;
@@ -92,11 +93,17 @@ int l2mcd_add_kif_to_if(char *ifname, uint32_t ifid, int fd, struct event *ev, i
     l2mcd_if_tree1->kif = l2mcd_if_tree2->kif = kif;
     if (oper != -1)
     {
-        l2mcd_if_tree1->oper = l2mcd_if_tree2->oper = oper;
+        l2mcd_if_tree1->link = l2mcd_if_tree2->link = oper;
     }
     if (po_id != -1)
     {
         l2mcd_if_tree1->po_id = l2mcd_if_tree2->po_id = po_id;
+    }
+    if (oper != -1 || po_id != -1)
+    {
+        /* link and spanning tree: what the port list says is its link, not
+         * whether it forwards (L2MCD_STP_STATE) */
+        l2mcd_if_tree1->oper = l2mcd_if_tree2->oper = l2mcd_if_forwarding(l2mcd_if_tree1);
     }
 
     if (fd != -1 && ev) {
@@ -172,11 +179,25 @@ l2mcd_if_tree_t* l2mcd_kif_to_rx_if(uint32_t kif)
     return l2mcd_if_tree;
 }
 
+static void l2mcd_port_oper_set(l2mcd_if_tree_t *t1, l2mcd_if_tree_t *t2, int oper, int notify, const char *why)
+{
+    t1->oper = t2->oper = oper;
+    if (!notify)
+        return;
+    l2mcd_port_state_notify_handler(t2, oper);
+    if (!strcmp(why, "(link change)"))
+        return;     /* l2mcd_portstate_update() logs the link */
+    L2MCD_LOG_NOTICE("%s port:%s kif:%d link:%s stp:%s: %s %s", FN, t2->iname, t2->kif,
+                     t2->link ? "up" : "down",
+                     t2->po_id ? "(LAG member)" : l2mcd_brport_state_name(l2mcd_brport_state(t2->kif)),
+                     oper ? "snooping on" : "snooping off", why);
+}
+
 int l2mcd_portstate_update(int kif, int state, char *iname)
 {
     l2mcd_if_tree_t *l2mcd_if_tree1 = NULL;
     l2mcd_if_tree_t *l2mcd_if_tree2 = NULL;
-    int prev_oper;
+    int prev_oper, prev_link, oper;
     int recreated = FALSE;
 
     l2mcd_if_tree1 = l2mcd_kif_to_if(kif);
@@ -215,24 +236,24 @@ int l2mcd_portstate_update(int kif, int state, char *iname)
         /*
          * The port tree has just been rebuilt and needs to be forcibly synchronized once.
          */
-        prev_oper = !state;
         recreated = TRUE;
     }
-    else
-    {
-        prev_oper = l2mcd_if_tree1->oper;
-    }
+    prev_oper = l2mcd_if_tree1->oper;
+    prev_link = l2mcd_if_tree1->link;
 
-    l2mcd_if_tree1->oper = state;
-    l2mcd_if_tree2->oper = state;
+    l2mcd_if_tree1->link = l2mcd_if_tree2->link = state;
+    oper = l2mcd_if_forwarding(l2mcd_if_tree1);
 
     /*
-     * Notifications are only triggered when the state actually changes, or when the port tree has just been rebuilt.
+     * The protocol hears of the port's state (link and spanning tree,
+     * L2MCD_STP_STATE) only when it actually changes, or when the port tree
+     * has just been rebuilt; the link status notification only when the link
+     * changes.
      */
-    if (recreated || prev_oper != state)
+    l2mcd_port_oper_set(l2mcd_if_tree1, l2mcd_if_tree2, oper, recreated || prev_oper != oper,
+                        state != prev_link ? "(link change)" : "(spanning tree)");
+    if (recreated || prev_link != state)
     {
-        l2mcd_port_state_notify_handler(l2mcd_if_tree2, state);
-
         l2mcsyncd_send_notify(
             NOTIFY_PARAM_LINK_STATUS,
             state ? "up" : "down",
@@ -429,4 +450,123 @@ int l2mcd_avll_init()
           __FUNCTION__, g_l2mcd_kif_to_if_tree, offset_kif,g_l2mcd_if_to_kif_tree, offset_ifid);
     pending_interface = list_new();
     return 0;
+}
+
+/* ---- spanning tree (L2MCD_STP_STATE, l2mcd.h) ---- */
+
+/* The kernel bridge port state of each netdev, by ifindex: BR_STATE_* from
+ * the AF_BRIDGE link messages, L2MCD_BRSTATE_UNKNOWN for a netdev that is no
+ * bridge port or whose state has not been seen. */
+static int8_t *g_brstate;
+static uint32_t g_brstate_n;
+#define L2MCD_BRSTATE_MAX_KIF (1u << 20)
+
+int l2mcd_brport_state(uint32_t kif)
+{
+    return kif < g_brstate_n ? g_brstate[kif] : L2MCD_BRSTATE_UNKNOWN;
+}
+
+const char *l2mcd_brport_state_name(int state)
+{
+    switch (state) {
+    case BR_STATE_DISABLED:   return "disabled";
+    case BR_STATE_LISTENING:  return "listening";
+    case BR_STATE_LEARNING:   return "learning";
+    case BR_STATE_FORWARDING: return "forwarding";
+    case BR_STATE_BLOCKING:   return "blocking";
+    default:                  return "unknown";
+    }
+}
+
+void l2mcd_brport_set(uint32_t kif, int state)
+{
+    if (kif >= g_brstate_n) {
+        uint32_t n = g_brstate_n ? g_brstate_n : 256;
+        int8_t *t;
+
+        if (state == L2MCD_BRSTATE_UNKNOWN)
+            return;
+        if (kif >= L2MCD_BRSTATE_MAX_KIF) {
+            L2MCD_LOG_NOTICE("%s kif %u: no state kept for an ifindex this high (not forwarding)", FN, kif);
+            return;
+        }
+        while (n <= kif)
+            n *= 2;
+        t = realloc(g_brstate, n);
+        if (!t) {
+            L2MCD_LOG_ERR("%s kif %u: no memory for its state (not forwarding)", FN, kif);
+            return;
+        }
+        memset(t + g_brstate_n, L2MCD_BRSTATE_UNKNOWN, n - g_brstate_n);
+        g_brstate = t;
+        g_brstate_n = n;
+    }
+    g_brstate[kif] = (int8_t)state;
+}
+
+void l2mcd_brport_clear_all(void)
+{
+    if (g_brstate)
+        memset(g_brstate, L2MCD_BRSTATE_UNKNOWN, g_brstate_n);
+}
+
+/* Whether the port takes part in snooping: its link is up and, unless it is a
+ * LAG member (whose frames are the LAG's, l2mcd_kif_to_rx_if), its bridge
+ * port is forwarding. Learning is not forwarding: the chip learns and drops. */
+int l2mcd_if_forwarding(l2mcd_if_tree_t *t)
+{
+    if (!t || !t->link)
+        return FALSE;
+    if (t->po_id)
+        return TRUE;
+    return l2mcd_brport_state(t->kif) == BR_STATE_FORWARDING;
+}
+
+/* The port's bridge state changed (or may have): tell the protocol if that
+ * changes whether it takes part, as l2mcd_portstate_update() does for a link. */
+void l2mcd_port_reevaluate(uint32_t kif, const char *why)
+{
+    l2mcd_if_tree_t *t1 = l2mcd_kif_to_if(kif), *t2;
+    int oper;
+
+    if (!t1 || !(t2 = l2mcd_if_to_kif(t1->ifid)))
+        return;
+    oper = l2mcd_if_forwarding(t1);
+    if (oper != t1->oper)
+        l2mcd_port_oper_set(t1, t2, oper, TRUE, why);
+}
+
+void l2mcd_port_reevaluate_all(const char *why)
+{
+    l2mcd_if_tree_t *t, *next;
+
+    for (t = M_AVLL_FIRST(g_l2mcd_kif_to_if_tree); t; t = next) {
+        next = M_AVLL_NEXT(g_l2mcd_kif_to_if_tree, t->node);
+        l2mcd_port_reevaluate(t->kif, why);
+    }
+}
+
+/* A frame arrived on port t (the LAG for a member): dropped, before anything
+ * reads it, unless the port takes part in snooping. Counted (l2mcd_ctl's
+ * not-fwd); the log line is at INFO: a blocking port hears a querier for as
+ * long as it blocks. */
+int l2mcd_rx_port_ok(int afi, uint32_t vid, l2mcd_if_tree_t *t)
+{
+    if (t->oper)
+        return TRUE;
+    g_rx_stats_not_fwd++;
+    L2MCD_LOG_INFO("%s rx: dropped on Vlan%u port %s: not forwarding (link %s, spanning tree %s)",
+                   afi == L2MCD_IPV6_AFI ? "MLD" : "IGMP", vid, t->iname, t->link ? "up" : "down",
+                   t->po_id ? "LAG member" : l2mcd_brport_state_name(l2mcd_brport_state(t->kif)));
+    return FALSE;
+}
+
+/* Nothing is sent out of a port that does not take part in snooping. */
+int l2mcd_tx_port_ok(l2mcd_if_tree_t *t, uint32_t vid)
+{
+    if (t->oper)
+        return TRUE;
+    g_tx_stats_not_fwd++;
+    L2MCD_LOG_DEBUG("tx: not sent on Vlan%u port %s: not forwarding", vid, t->iname);
+    return FALSE;
 }

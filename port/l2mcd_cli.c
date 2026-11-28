@@ -60,7 +60,7 @@ void l2mcd_dump_portdb_tree(int id)
     if (id) L2MCD_CLI_PRINT("\nIF to KIF Tree:");
     else L2MCD_CLI_PRINT("\nKIF to IF Tree:");
     L2MCD_CLI_PRINT("========================================================================================================================");
-    L2MCD_CLI_PRINT("  Interface           Po          ifindex   Kif  Oper  EventPtr   RxPkts  Sk:Id  Sk:Tpkts/Ipkts/Tdrops/Idrops");
+    L2MCD_CLI_PRINT("  Interface           Po          ifindex   Kif  Oper  EventPtr   RxPkts  Sk:Id  Sk:Tpkts/Ipkts/Tdrops/Idrops  Link STP");
     L2MCD_CLI_PRINT("=========================================================================================================================");
     for (l2mcd_if_tree = M_AVLL_FIRST(l2mcd_kif_if_tree); l2mcd_if_tree; l2mcd_if_tree = M_AVLL_NEXT(l2mcd_kif_if_tree, l2mcd_if_tree->node))
     {
@@ -71,11 +71,12 @@ void l2mcd_dump_portdb_tree(int id)
             l2mcd_if_tree->sock_pkts +=lStats.tp_packets;
             l2mcd_if_tree->sock_drops+=lStats.tp_drops;
         }
-        L2MCD_CLI_PRINT("%14s %14s      %5d %5d %s %10p %5d %5d %d/%d/%d/%d ", 
+        L2MCD_CLI_PRINT("%14s %14s      %5d %5d %s %10p %5d %5d %d/%d/%d/%d  %s %s", 
           l2mcd_if_tree->iname,  l2mcd_if_tree->po_id ? portdb_get_ifname_from_portindex(l2mcd_if_tree->po_id):" ",
           l2mcd_if_tree->ifid, l2mcd_if_tree->kif, l2mcd_if_tree->oper?"UP  ":"DOWN", 
           l2mcd_if_tree->igmp_rx_event, l2mcd_if_tree->rx_pkts, l2mcd_if_tree->sock_fd,l2mcd_if_tree->sock_pkts, lStats.tp_packets,  
-          l2mcd_if_tree->sock_drops,lStats.tp_drops);
+          l2mcd_if_tree->sock_drops,lStats.tp_drops, l2mcd_if_tree->link ? "up  " : "down",
+          l2mcd_if_tree->po_id ? "(LAG)" : l2mcd_brport_state_name(l2mcd_brport_state(l2mcd_if_tree->kif)));
     }
     L2MCD_CLI_PRINT("=========================================================================");
 }
@@ -413,6 +414,7 @@ void l2mcd_print_global_var()
 	// L2MCD_CLI_PRINT("no_flood_enable=%d",gIgmp.no_flood_enabled);
 	L2MCD_CLI_PRINT("oper_version=%d",gIgmp.oper_version);
 	L2MCD_CLI_PRINT("Global Config Version=%d",gIgmp.cfg_version);
+	L2MCD_CLI_PRINT("Not forwarding (spanning tree): not-fwd:%u, tx-not-fwd:%u", g_rx_stats_not_fwd, g_tx_stats_not_fwd);
 	L2MCD_CLI_PRINT("Snooping Vlan Count=%d",gIgmp.mld_snp_vlan_count);
 	L2MCD_CLI_PRINT("Global Mac=0x%x:0x%x:0x%x:0x%x:0x%x:0x%x",gIgmp.mac[0],gIgmp.mac[1],gIgmp.mac[2],gIgmp.mac[3],gIgmp.mac[4],gIgmp.mac[5]);
 	L2MCD_CLI_PRINT("Pkt Recv-Stats: Total:%d igmp:%d, pim:%d, non-igmp:%d, no_aux:%d, no_tag:%d, inv-tag:%d",
