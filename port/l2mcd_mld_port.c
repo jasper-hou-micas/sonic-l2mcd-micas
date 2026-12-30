@@ -3698,7 +3698,7 @@ BOOLEAN mcast_validate_mld_packet(IP6_RX_PKT_MSG *mld_pkt_msg)
                                mldver, mcast_print_addr(&dest_addr), mcast_print_addr(&mldv2_addr));
                 return FALSE;
             }
-            MLDV2_GROUP_RECORD *mldv2_group_rec = &mesg->group_record;
+            MLDV2_GROUP_RECORD *mldv2_group_rec = mesg->group_record;
             int num_srcs = ntohs(mldv2_group_rec->num_srcs);
             if (num_srcs != 1)
             {
